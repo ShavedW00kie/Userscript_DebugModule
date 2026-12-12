@@ -1,6 +1,29 @@
 /**
  * File: userscript-debugger-module.js
- * Version: 1.0.4
+ * Version: 1.0.5
+ * Module ID: userscript-debugger-module
+ * 2026-12-12: preserve named counters, filter private fields before clipping,
+ * stop on focus loss or detach, batch watch paints and isolate debugger UI.
+ * In-memory only. No network, storage, interception or independent matches.
+ * Send reviewed event names, numeric counts/statuses and route templates only.
+ * Never supply page text, raw responses, secrets, proxies or personal data.
+ * Filters cannot identify arbitrary prose or private application identifiers.
+ * Structural selectors are best effort. Review reports before sharing.
+ * Limits below count UTF-16 units. Copy includes all retained entries.
+ * Sample up to 8 changes per delivery, retain 40. Re-pick after replacement.
+ * Host owns settings, donations and teardown. If GM_info.script.name is
+ * unavailable use the literal host name. Bind once per mounted settings row.
+ * Keep the toggle and Copy Logs to Clipboard beside the support controls.
+ * Frozen API. log(message, level="INFO"), info/warn/error(message), clear(),
+ * stopInspection() and destroy() return undefined. toggleView() returns
+ * visibility. inspect(), inspectElement(node) and watchElement(node=selection)
+ * return success booleans. getInspectionReport() returns plain text.
+ * copy(button=null) and copyInspection(button=null) resolve to booleans.
+ * Only use inspection on the page the user opened and is actively viewing.
+ * Blur ends selection. Stop watch retains only selection lifecycle tracking.
+ * Clipboard fallback briefly creates a read-only textarea in the page.
+ * Reserved count labels are literal only as keys. Other ambiguous credential-
+ * shaped names get distinct masked labels. No raw headers or stack traces.
  * Advanced Modular Userscript Debugger with optional DOM Inspector
  * Author: ShavedW00kie (Torn: ThaWookie [2954173] )
  * Namespace: https://github.com/ShavedW00kie/
@@ -45,6 +68,7 @@ function initializeModularDebugger(scriptNamespace) {
     "use strict";
     if (scriptNamespace === undefined) scriptNamespace = "App";
 
+
     const randomId = (() => {
         try {
             if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -68,7 +92,7 @@ function initializeModularDebugger(scriptNamespace) {
     });
     const state = {
         logs: [], head: 0, length: 0, destroyed: false, 
-        frames: new Set(), statuses: new Map(), resizeObserver: null,
+        controls: new Map(), frames: new Set(), statuses: new Map(), resizeObserver: null,
         root: null, logArea: null, inspector: null, inspectorText: null,
         style: null, statusBar: null, highlight: null,
         panelMode: "logs", selected: null, picking: false,
@@ -78,26 +102,39 @@ function initializeModularDebugger(scriptNamespace) {
         pendingMutations: 0, mutationLogPending: false,
         viewportListeners: false, highlightPending: false
     };
-    const SENSITIVE = /(?:^key$|api[_-]?key|apikey|token|auth|authorization|cookie|secret|passwd|password|csrf|session|bearer|credential|client[_-]?secret|refresh[_-]?token|access[_-]?token)/i;
+    const SENSITIVE = /(?:key$|headers?|payload|postdata|requestbody|response(?!Status|Time|Code|Count)|body$|private|^form|formData|value$|^text$|pageText|innerText|textContent|html|stack|url|href|query|^data$|api[_-]?key|apikey|token|auth|authorization|cookie|secret|passwd|password|csrf|session|bearer|credential|client[_-]?secret|refresh[_-]?token|access[_-]?token)/i;
     const SAFE_ATTRIBUTES = new Set([
         "id", "class", "role", "type", "aria-expanded",
         "aria-hidden", "data-testid", "data-test", "data-role", "data-state"
     ]);
 
     /* ---------- Redacted, bounded logging ---------- */
+    const counters = new Set(["outsideContainer", "comparisonErrors"]);
+    const namespace = typeof scriptNamespace === "string" ? redact(scriptNamespace) : "App";
     function redact(value) {
-        return String(value)
-            .replace(/\b(?:Authorization|Proxy-Authorization)\s*:\s*[^\r\n]+/gi, "Authorization: [REDACTED]")
-            .replace(/\b[A-Za-z0-9]{16}\b/g, "[POSSIBLE KEY REDACTED]")
-            // Bearer tokens and known secret-bearing URL parameters.
-            .replace(/(\bBearer\s+)[A-Za-z0-9._~+/-]+/gi, "$1[REDACTED]")
-            .replace(/([?&](?:key|api_key|token|access_token|refresh_token|secret|session|csrf)=)[^&#\s\"'<>}\]]+/gi, "$1[REDACTED]")
-            // Quoted property values, including embedded spaces.
-            .replace(/(["']?(?:api[_-]?key|apikey|token|authorization|cookie|password|passwd|secret|csrf|session|access[_-]?token|refresh[_-]?token)["']?\s*[:=]\s*)(["'])([^"']*)\2/gi,
-                (_, prefix, quote) => `${prefix}${quote}[REDACTED]${quote}`)
-            // Unquoted key=value patterns.
-            .replace(/(["']?(?:api[_-]?key|apikey|token|authorization|cookie|password|passwd|secret|csrf|session|access[_-]?token|refresh[_-]?token)["']?\s*[:=]\s*)(?!["'])([^\s"',;}&\]]+)/gi,
-                (_, prefix) => `${prefix}[REDACTED]`);
+        const text = String(value);
+        // Drop whole credential-bearing lines, including multi-cookie tails.
+        // Match each assignment name once even on long repeated input.
+        const clean = /[:=]|\b(?:bearer|basic|apikey)\s/i.test(text) ?
+            text.split(/\r?\n/).map(line => {
+                if (/\b(?:bearer|basic|apikey)\s/i.test(line)) return "[REDACTED]";
+                const assignment = /(?:^|[^\w-])([\w-]+)["']?\s*[:=]/g;
+                let match;
+                while ((match = assignment.exec(line))) {
+                    if (SENSITIVE.test(match[1])) return "[REDACTED]";
+                    assignment.lastIndex--; // Reuse the delimiter for chained assignments.
+                }
+                return line;
+            }).join("\n") : text;
+        return clean
+            .replace(/(?:[a-z][\w+.-]{0,20}:\/\/|\/\/|(?:^|\s)\/[^\s?]*[?#]|\?\w+=|\b(?:data|javascript|mailto):)[^\s]*/gi, "[URL OMITTED]")
+            .replace(/(^|[^A-Za-z0-9])[A-Za-z0-9]{16}(?![A-Za-z0-9])/g, "$1[POSSIBLE KEY REDACTED]");
+    }
+    function fieldName(result, key) {
+        const base = counters.has(key) ? key : trim(redact(key), 160);
+        let name = base;
+        for (let i = 2; Object.prototype.hasOwnProperty.call(result, name); i++) name = base + "#" + i;
+        return name;
     }
 
     // Does not call getters or toJSON. Proxies can still execute traps; never
@@ -107,10 +144,11 @@ function initializeModularDebugger(scriptNamespace) {
         const path = new WeakSet();
         function visit(item, depth) {
             if (--remaining < 0) return "[Traversal limit]";
-            if (typeof item === "string") return redact(item.slice(0, 8192));
+            if (typeof item === "string") return trim(redact(item), 8192);
+            if (typeof item === "number" && /^\d{16}$/.test(String(item))) return "[POSSIBLE KEY REDACTED]";
             if (item === null || typeof item === "boolean" || typeof item === "number") return item;
             if (typeof item === "undefined") return "[undefined]";
-            if (typeof item === "bigint" || typeof item === "symbol") return String(item);
+            if (typeof item === "bigint" || typeof item === "symbol") return redact(item);
             if (typeof item === "function") return "[Function]";
             if (path.has(item)) return "[Circular]";
             if (depth >= 5) return "[Depth limit]";
@@ -118,20 +156,23 @@ function initializeModularDebugger(scriptNamespace) {
             try {
                 const result = Object.create(null);
                 let count = 0;
+                // Lazy stack formatting can invoke custom message/name getters.
                 if (item instanceof Error) {
-                    for (const key of ["name", "message", "stack"]) {
-                        const descriptor = Object.getOwnPropertyDescriptor(item, key);
-                        result[key] = descriptor && "value" in descriptor
-                            ? visit(descriptor.value, depth + 1) : "[Unavailable/accessor]";
+                    for (const key of ["name", "message"]) {
+                        const d = Object.getOwnPropertyDescriptor(item, key);
+                        result[key] = d && "value" in d ? visit(d.value, depth + 1) : "[Unavailable/accessor]";
                     }
+                    result.stack = "[REDACTED]";
                 }
+                if (typeof Node === "function" && item instanceof Node) return "[DOM omitted]";
                 // for-in permits early exit without allocating Object.keys for
                 // every property. Reflection itself is not a hard time limit.
                 for (const key in item) {
                     if (!Object.prototype.hasOwnProperty.call(item, key)) continue;
                     if (++count > 40 || remaining <= 0) { result["[Truncated]"] = true; break; }
                     const descriptor = Object.getOwnPropertyDescriptor(item, key);
-                    result[redact(key.slice(0, 160))] = SENSITIVE.test(key) ? "[REDACTED]"
+                    if (item instanceof Error && ["name", "message", "stack"].includes(key)) continue;
+                    result[fieldName(result, key)] = SENSITIVE.test(key) ? "[REDACTED]"
                         : descriptor && "value" in descriptor ? visit(descriptor.value, depth + 1) : "[Accessor omitted]";
                 }
                 return result;
@@ -139,7 +180,7 @@ function initializeModularDebugger(scriptNamespace) {
             finally { path.delete(item); }
         }
         try {
-            if (typeof value === "string") return redact(value.slice(0, LIMITS.entry));
+            if (typeof value === "string") return trim(redact(value), LIMITS.entry);
             return JSON.stringify(visit(value, 0));
         } catch (_) { return "[Unserializable]"; }
     }
@@ -209,6 +250,7 @@ function initializeModularDebugger(scriptNamespace) {
         if (selection) for (let i = 0; i < selection.rangeCount; i++) ranges.push(selection.getRangeAt(i).cloneRange());
         let caret = null;
         try { if (previousFocus && typeof previousFocus.selectionStart === "number") caret = [previousFocus.selectionStart, previousFocus.selectionEnd, previousFocus.selectionDirection]; } catch (_) {}
+        markUI(input);
         input.value = text;
         input.readOnly = true;
         input.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;z-index:-1";
@@ -223,24 +265,26 @@ function initializeModularDebugger(scriptNamespace) {
             input.remove();
             try { if (previousFocus && previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
                 if (caret) previousFocus.setSelectionRange(...caret);
-                if (selection) { selection.removeAllRanges(); ranges.forEach(range => selection.addRange(range)); } } catch (_) { /* Non-focusable element. */ }
+                else if (selection) { selection.removeAllRanges(); ranges.forEach(range => selection.addRange(range)); } } catch (_) { /* Non-focusable element. */ }
         }
     }
     async function writeClipboard(text) {
         try {
             if (typeof GM_setClipboard === "function") {
-                await Promise.resolve(GM_setClipboard(text, "text"));
-                return true;
+                if (await Promise.resolve(GM_setClipboard(text, "text")) !== false) return true;
             }
+        } catch (_) { /* Try modern manager. */ }
+        try {
             if (typeof GM !== "undefined" && typeof GM.setClipboard === "function") {
-                await GM.setClipboard(text, "text");
-                return true;
+                if (await GM.setClipboard(text, "text") !== false) return true;
             }
         } catch (_) { /* Try browser APIs. */ }
-        if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-            try { await navigator.clipboard.writeText(text); return true; }
-            catch (_) { /* Restricted WebView. */ }
-        }
+        try {
+            if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (_) { /* Restricted WebView. */ }
         return copyFallback(text);
     }
     function showCopyResult(button, result) {
@@ -257,7 +301,7 @@ function initializeModularDebugger(scriptNamespace) {
         state.statuses.set(button, saved);
     }
     async function copy(button = null) {
-        if (state.destroyed) return false;
+        if (!active()) return false;
         const text = state.logs.slice(state.head).join("\n");
         if (!text) { showCopyResult(button, "Empty"); return false; }
         const success = await writeClipboard(text);
@@ -268,25 +312,35 @@ function initializeModularDebugger(scriptNamespace) {
 
     /* ---------- Safe DOM descriptions ---------- */
     function isElement(node) { return Boolean(node && node.nodeType === 1 && node.tagName); }
-    function tag(node) { return isElement(node) ? node.tagName.toLowerCase() : "(none)"; }
+    function tag(node) { return isElement(node) ? redact(node.tagName.toLowerCase()) : "(none)"; }
+    function safeToken(name) {
+        return /^[\w-]+$/.test(name) && !SENSITIVE.test(name) && redact(name) === name;
+    }
+    function firstChildren(element) {
+        const list = [];
+        for (let child = element.firstElementChild; child && list.length < LIMITS.children; child = child.nextElementSibling) {
+            if (!isOurUI(child)) list.push(child);
+        }
+        return list;
+    }
     function describe(node) {
-        if (!isElement(node)) return "(none)";
+        if (!isElement(node) || isOurUI(node)) return "(none)";
         let text = tag(node);
         const nodeId = node.getAttribute("id");
-        if (nodeId && !SENSITIVE.test(nodeId)) text += `#${trim(redact(nodeId), 50)}`;
-        const classes = Array.from(node.classList || []).filter(name => !SENSITIVE.test(name)).slice(0, 3);
+        if (nodeId && safeToken(nodeId)) text += `#${trim(redact(nodeId), 50)}`;
+        const classes = Array.from(node.classList || []).filter(name => safeToken(name)).slice(0, 3);
         if (classes.length) text += "." + classes.map(name => trim(redact(name), 48)).join(".");
         return trim(text, 180);
     }
     function selectorSegment(node) {
         if (!isElement(node)) return "";
         const nodeId = node.getAttribute("id");
-        if (nodeId && /^[A-Za-z_][\w-]{0,60}$/.test(nodeId) && !SENSITIVE.test(nodeId)) {
+        if (nodeId && /^[A-Za-z_][\w-]{0,60}$/.test(nodeId) && safeToken(nodeId)) {
             return `#${nodeId}`;
         }
         let part = tag(node);
         const classNames = Array.from(node.classList || [])
-            .filter(name => /^[A-Za-z_][\w-]{0,45}$/.test(name) && !SENSITIVE.test(name))
+            .filter(name => /^[A-Za-z_][\w-]{0,45}$/.test(name) && safeToken(name))
             .slice(0, 2);
         part += classNames.map(name => `.${name}`).join("");
         if (node.parentElement) {
@@ -314,7 +368,8 @@ function initializeModularDebugger(scriptNamespace) {
         if (!isElement(element)) return "";
         for (const attr of Array.from(element.attributes || [])) {
             if (!SAFE_ATTRIBUTES.has(attr.name) || SENSITIVE.test(attr.name)) continue;
-            if (SENSITIVE.test(attr.value)) continue;
+            if (!attr.value.split(/\s+/).every(safeToken)) continue;
+            if (attr.name !== "class" && /\s/.test(attr.value)) continue;
             result.push(`${attr.name}="${escapeHTML(trim(redact(attr.value), 90))}"`);
             if (result.length >= 8) break;
         }
@@ -334,7 +389,7 @@ function initializeModularDebugger(scriptNamespace) {
             const open = `<${name}${safeAttributeText(node)}>`;
             if (skip.test(name)) return `${open}[contents omitted]</${name}>`;
             if (depth >= 2) return `${open}[descendants omitted]</${name}>`;
-            const kids = Array.from(node.children).slice(0, LIMITS.children);
+            const kids = firstChildren(node);
             const nested = kids.map(child => recurse(child, depth + 1)).join("\n");
             const note = node.children.length > LIMITS.children ? "\n[additional children omitted]" : "";
             return `${open}${nested ? `\n${nested}${note}\n` : "[text omitted]"}</${name}>`;
@@ -353,21 +408,20 @@ function initializeModularDebugger(scriptNamespace) {
     }
     function getInspectionReport() {
         const element = state.selected;
-        if (!isElement(element)) return "No element selected.";
+        if (!active() || !isElement(element) || !element.isConnected) return "No element selected.";
         const ancestors = [];
         let ancestor = element.parentElement;
         for (let i = 0; i < LIMITS.parents && isElement(ancestor); i++, ancestor = ancestor.parentElement) {
             ancestors.push(`  ${i + 1}. ${describe(ancestor)}`);
         }
-        const children = Array.from(element.children).slice(0, LIMITS.children)
+        const children = firstChildren(element)
             .map((child, index) => `  ${index + 1}. ${describe(child)}`);
-        const page = typeof location !== "undefined"
-            ? (location.origin === "null" ? "(local document)" : `${location.origin}${location.pathname}`)
-            : "(unknown)";
-        return trim(redact([
-            `DOM INSPECTION | ${redact(String(scriptNamespace))}`,
+        const page = typeof location !== "undefined" && location.hostname === "www.torn.com"
+            ? "www.torn.com" : "(origin omitted)";
+        return trim([
+            `DOM INSPECTION | ${redact(namespace)}`,
             `Time: ${new Date().toISOString()}`,
-            `Page (query omitted): ${redact(page)}`,
+            `Page (path and query omitted): ${redact(page)}`,
             `Selected: ${describe(element)}`,
             `Connected: ${element.isConnected}`,
             `Selector (best effort): ${makeSelector(element)}`,
@@ -377,21 +431,29 @@ function initializeModularDebugger(scriptNamespace) {
             `Sibling context: previous=${describe(element.previousElementSibling)}, next=${describe(element.nextElementSibling)}`,
             `Structural preview (text nodes, form values, URLs and scripts omitted; review attributes before sharing):\n${structuralHTML(element)}`,
             `Recent observed mutations (${state.changeLog.length}):\n${state.changeLog.join("\n") || "  (none)"}`
-        ].join("\n\n")), LIMITS.report);
+        ].join("\n\n"), LIMITS.report);
     }
 
     /* ---------- On-demand DOM selection and mutation watch ---------- */
-    function isOurUI(node) {
-        return Boolean(isElement(node) && (
-            (state.root && state.root.contains(node)) ||
-            (state.highlight && state.highlight.contains(node))
-        ));
+    function active() {
+        return !state.destroyed && typeof document !== "undefined" && !document.hidden &&
+            (typeof document.hasFocus !== "function" || document.hasFocus());
     }
+    function markUI(node) { node.setAttribute("data-tw-debug-ui", ""); }
+    function isOurUI(node) {
+        return Boolean(isElement(node) && ((node.closest && node.closest("[data-tw-debug-ui]")) ||
+            (state.root && state.root.contains(node)) || node === state.highlight));
+    }
+    function leavePage() {
+        if (state.selected || state.picking || state.panelMode === "inspect") stopInspection();
+    }
+    function onVisibility() { if (!active()) leavePage(); }
     function ensureHighlight() {
         if (state.destroyed || !state.selected || !state.root || state.root.hidden || state.panelMode !== "inspect") return null;
         if (state.highlight && state.highlight.isConnected) return state.highlight;
         if (!document.body) return null;
         const node = document.createElement("div");
+        markUI(node);
         node.setAttribute("aria-hidden", "true");
         node.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #00dbff;box-shadow:0 0 0 1px #001e28;box-sizing:border-box;display:none";
         document.body.appendChild(node);
@@ -399,6 +461,7 @@ function initializeModularDebugger(scriptNamespace) {
         return node;
     }
     function updateHighlight() {
+        if (!active()) return;
         const marker = ensureHighlight();
         if (!marker) return;
         const node = state.selected;
@@ -425,6 +488,9 @@ function initializeModularDebugger(scriptNamespace) {
         if (typeof window === "undefined" || enable === state.viewportListeners) return;
         state.viewportListeners = enable;
         const method = enable ? "addEventListener" : "removeEventListener";
+        window[method]("blur", leavePage);
+        window[method]("pagehide", leavePage);
+        document[method]("visibilitychange", onVisibility);
         window[method]("scroll", onViewportChanged, true);
         window[method]("resize", onViewportChanged);
     }
@@ -432,7 +498,7 @@ function initializeModularDebugger(scriptNamespace) {
         if (state.highlight) { state.highlight.remove(); state.highlight = null; }
     }
     function updateInspector() {
-        if (!state.inspectorText) return;
+        if (!state.inspectorText || !active() || state.panelMode !== "inspect") return;
         state.inspectorText.textContent = state.selected ? trim([
             `Selected: ${describe(state.selected)}`,
             `Parent: ${describe(state.selected.parentElement)}`,
@@ -459,13 +525,14 @@ function initializeModularDebugger(scriptNamespace) {
     }
     function onPickKey(event) {
         if (event.key === "Escape") {
+            event.stopImmediatePropagation();
             event.preventDefault();
             stopPicker();
             updateInspector();
         }
     }
     function startPicker() {
-        if (state.destroyed || !state.root || !state.root.isConnected || state.root.hidden || state.picking) return;
+        if (!active() || !state.root || !state.root.isConnected || state.root.hidden || state.picking) return;
         state.picking = true;
         document.addEventListener("click", onPickClick, true);
         ["pointerdown", "pointerup", "touchstart", "touchend", "mousedown", "mouseup"].forEach(type => document.addEventListener(type, suppressPickAction, { capture: true, passive: false }));
@@ -482,19 +549,22 @@ function initializeModularDebugger(scriptNamespace) {
     }
     function stopWatch() {
         if (state.observer) state.observer.disconnect();
-        if (state.parentObserver) state.parentObserver.disconnect();
         state.observer = null;
-        state.parentObserver = null;
         state.watching = false;
         state.pendingMutations = 0;
         updateInspector();
     }
     function handleMutations(mutations) {
-        if (!state.watching) return;
+        if (!active()) { leavePage(); return; }
+        if (!state.watching || !state.selected) return;
         const stamp = new Date().toISOString();
         let changed = 0;
         for (const mutation of mutations) {
             if (changed >= 8) break;
+            if (isOurUI(mutation.target)) continue;
+            if (mutation.type === "childList" &&
+                Array.prototype.every.call(mutation.addedNodes, isOurUI) &&
+                Array.prototype.every.call(mutation.removedNodes, isOurUI)) continue;
             const detail = mutation.type === "characterData" ? "text node changed (content omitted)" : mutation.type === "attributes"
                 ? `attribute ${mutation.attributeName} on ${describe(mutation.target)}`
                 : `childList (+${mutation.addedNodes.length}/-${mutation.removedNodes.length}) on ${describe(mutation.target)}`;
@@ -510,18 +580,43 @@ function initializeModularDebugger(scriptNamespace) {
                     state.mutationLogPending = false;
                     const count = state.pendingMutations;
                     state.pendingMutations = 0;
+                    if (!active()) { leavePage(); return; }
+                    if (count && state.watching) updateInspector();
                     if (count && state.watching) log(`DOM watch: ${count} sampled change(s) near ${describe(state.selected)}`, "DEBUG");
                 });
             }
         }
-        if (state.selected && !state.selected.isConnected) {
-            warn(`DOM watch: selected element detached: ${describe(state.selected)}`);
-            stopWatch();
+        checkSelection();
+    }
+    function parentOf(node) {
+        return node.parentNode || (node.nodeType === 11 ? node.host : null);
+    }
+    function checkSelection() {
+        if (!state.selected) return;
+        if (!active()) { leavePage(); return; }
+        if (!state.selected.isConnected || isOurUI(state.selected)) {
+            warn("DOM selection detached or replaced. Pick again.");
+            stopInspection();
+        } else if (state.ancestors.some((node, i) => node !==
+            parentOf(i ? state.ancestors[i - 1] : state.selected))) {
+            observeParents();
         }
-        updateInspector();
+    }
+    function observeParents() {
+        if (state.parentObserver) state.parentObserver.disconnect();
+        state.ancestors = [];
+        if (!state.selected || typeof MutationObserver === "undefined") return;
+        state.parentObserver = new MutationObserver(records => {
+            if (state.watching) handleMutations(records);
+            else checkSelection();
+        });
+        for (let node = state.selected.parentNode; node; node = parentOf(node)) {
+            state.ancestors.push(node);
+            state.parentObserver.observe(node, { childList: true });
+        }
     }
     function watchElement(element = state.selected) {
-        if (state.destroyed || !isElement(element) || !element.isConnected || element === document.documentElement || element === document.body) {
+        if (!active() || !isElement(element) || isOurUI(element) || !element.isConnected || element === document.documentElement || element === document.body) {
             warn("DOM watch requires a specific element, not the document root/body.");
             return false;
         }
@@ -538,14 +633,6 @@ function initializeModularDebugger(scriptNamespace) {
             attributes: true, childList: true, characterData: true, subtree: true,
             attributeFilter: ["class", "id", "role", "aria-expanded", "hidden", "disabled", "data-state"]
         });
-        if (element.parentElement) {
-            state.parentObserver = new MutationObserver(handleMutations);
-            let ancestor = element.parentElement;
-            while (ancestor) {
-                state.parentObserver.observe(ancestor, { childList: true });
-                ancestor = ancestor.parentNode;
-            }
-        }
         state.watching = true;
         info(`DOM watch enabled: ${describe(element)}`);
         updateInspector();
@@ -558,9 +645,10 @@ function initializeModularDebugger(scriptNamespace) {
         if (next && next !== document.body && next !== document.documentElement) inspectElement(next);
     }
     function inspectElement(element) {
-        if (state.destroyed || !isElement(element) || isOurUI(element) || !ensureUI()) return false;
+        if (!active() || !isElement(element) || !element.isConnected || (element.ownerDocument && element.ownerDocument !== document) || isOurUI(element) || !ensureUI()) return false;
         if (state.watching && state.selected !== element) stopWatch();
         state.selected = element;
+        observeParents();
         if (state.resizeObserver) state.resizeObserver.disconnect();
         if (typeof ResizeObserver === "function") {
             state.resizeObserver = new ResizeObserver(onViewportChanged);
@@ -568,12 +656,11 @@ function initializeModularDebugger(scriptNamespace) {
         }
         state.changeLog.length = 0;
         showPanel("inspect");
-        updateInspector();
         info(`DOM selected: ${describe(element)} | ${makeSelector(element)}`);
         return true;
     }
     function inspect() {
-        if (!showPanel("inspect")) return false;
+        if (!active() || !showPanel("inspect")) return false;
         startPicker();
         return true;
     }
@@ -581,16 +668,21 @@ function initializeModularDebugger(scriptNamespace) {
         stopPicker();
         stopWatch();
         state.selected = null;
+        if (state.parentObserver) state.parentObserver.disconnect();
+        state.parentObserver = null;
+        state.ancestors = [];
         if (state.resizeObserver) state.resizeObserver.disconnect();
         state.resizeObserver = null;
         state.changeLog.length = 0;
         removeHighlight();
         setViewportListeners(false);
-        if (state.root && !state.root.hidden) showPanel("logs");
+        if (!state.destroyed && state.root && state.root.isConnected && !state.root.hidden) showPanel("logs");
+        state.panelMode = "logs";
+        if (state.inspectorText) state.inspectorText.textContent = "";
     }
     async function copyInspection(button = null) {
         if (state.destroyed) return false;
-        if (!state.selected) { showCopyResult(button, "No selection"); return false; }
+        if (!active() || !state.selected || !state.selected.isConnected) { showCopyResult(button, "No selection"); return false; }
         const result = await writeClipboard(getInspectionReport());
         showCopyResult(button, result ? "Copied!" : "Failed");
         return result;
@@ -605,6 +697,7 @@ function initializeModularDebugger(scriptNamespace) {
         button.setAttribute("aria-label", label);
         button.className = `${id}-btn`;
         button.addEventListener("click", handler);
+        state.controls.set(button, handler);
         return button;
     }
     function ensureStyles() {
@@ -612,6 +705,7 @@ function initializeModularDebugger(scriptNamespace) {
         if (state.style && state.style.isConnected) return;
         if (!document.head && !document.body) return;
         const style = document.createElement("style");
+        markUI(style);
         style.id = `${id}-styles`;
         style.textContent = `
           @keyframes ${id}-reset {from{opacity:.7}to{opacity:1}}
@@ -640,19 +734,22 @@ function initializeModularDebugger(scriptNamespace) {
         state.style = style;
     }
     function ensureUI() {
-        if (state.destroyed) return false;
-        if (state.root && state.root.isConnected) { ensureStyles(); return true; }
+        if (state.destroyed || typeof document === "undefined") return false;
+        if (state.root && state.root.isConnected && state.observedBody === document.body) { ensureStyles(); return true; }
+        if (state.root && !state.uiObserver && state.root.isConnected) { ensureStyles(); return true; }
+        if (state.root) releasePanel();
         if (!document.body) return false;
         ensureStyles();
         const root = document.createElement("section");
+        markUI(root);
         root.id = id;
         root.hidden = true;
-        root.setAttribute("aria-label", `Debug console: ${String(scriptNamespace)}`);
+        root.setAttribute("aria-label", `Debug console: ${namespace}`);
         const toolbar = document.createElement("div");
         toolbar.className = `${id}-toolbar`;
         const title = document.createElement("span");
         title.className = `${id}-title`;
-        title.textContent = `🪲 ${String(scriptNamespace)}`;
+        title.textContent = `🪲 ${namespace}`;
         toolbar.append(title,
             createButton("Copy", "Copy logs", function () { void copy(this); }),
             createButton("Clear", "Clear logs", clear),
@@ -671,7 +768,7 @@ function initializeModularDebugger(scriptNamespace) {
             createButton("↑ Parent", "Inspect parent element", () => moveSelection("parent")),
             createButton("↓ Child", "Inspect first child element", () => moveSelection("child")),
             createButton("Watch", "Watch selected element for DOM mutations", () => { watchElement(); }),
-            createButton("Stop watch", "Disconnect mutation observers", stopWatch),
+            createButton("Stop watch", "Stop recording changes", stopWatch),
             createButton("Copy DOM", "Copy sanitized DOM report", function () { void copyInspection(this); }),
             createButton("Exit", "Close inspector", stopInspection));
         const status = document.createElement("div");
@@ -685,22 +782,30 @@ function initializeModularDebugger(scriptNamespace) {
         attachUIObserver();
         return true;
     }
+    function releasePanel() {
+        if (state.uiObserver) state.uiObserver.disconnect();
+        state.uiObserver = state.observedBody = null;
+        for (const [button, handler] of state.controls) {
+            button.removeEventListener("click", handler);
+            const saved = state.statuses.get(button);
+            if (saved) {
+                clearTimeout(saved.timer);
+                button.replaceChildren(...saved.nodes);
+                state.statuses.delete(button);
+            }
+        }
+        state.controls.clear();
+        stopInspection();
+        if (state.root) state.root.remove();
+        state.root = state.logArea = state.inspector = state.inspectorText = state.statusBar = null;
+    }
     function attachUIObserver() {
         if (typeof MutationObserver === "undefined" || !document.body) return;
         if (state.uiObserver) state.uiObserver.disconnect();
         // Only direct children of body, not the constantly changing React subtree.
         state.uiObserver = new MutationObserver(() => {
             if (state.root && (!state.root.isConnected || state.observedBody !== document.body)) {
-                stopPicker();
-                stopWatch();
-                removeHighlight();
-                setViewportListeners(false);
-                if (state.root) state.root.remove();
-                if (state.resizeObserver) state.resizeObserver.disconnect();
-                state.resizeObserver = null;
-                state.selected = null;
-                state.root = state.logArea = state.inspector = state.inspectorText = state.statusBar = null;
-                state.uiObserver.disconnect();
+                releasePanel();
             }
         });
         state.uiObserver.observe(document.body, { childList: true });
@@ -733,9 +838,8 @@ function initializeModularDebugger(scriptNamespace) {
     function destroy() {
         if (state.destroyed) return;
         state.destroyed = true;
-        stopInspection();
-        if (state.uiObserver) state.uiObserver.disconnect();
-        if (state.resizeObserver) state.resizeObserver.disconnect();
+        releasePanel();
+
         for (const handle of state.frames) {
             if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle);
         }
@@ -745,7 +849,6 @@ function initializeModularDebugger(scriptNamespace) {
             button.replaceChildren(...saved.nodes);
         }
         state.statuses.clear();
-        if (state.root) state.root.remove();
         if (state.style) state.style.remove();
         removeHighlight();
         state.root = state.logArea = state.inspector = state.inspectorText = state.statusBar = state.style = null;
