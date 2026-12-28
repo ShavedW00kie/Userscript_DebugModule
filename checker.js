@@ -1,11 +1,11 @@
-/* Debugger release checker 1.0.0 | 2026-12-12 | ShavedW00kie | BSD-3-Clause
+/* Debugger release checker 1.0.1 | 2026-12-27 | ShavedW00kie | BSD-3-Clause
  * Embed separately in the strict host. Call once per host to get check().
  * Pin both values as build constants. No arguments means no I/O.
  * Show result.message via textContent in settings. Never use it as code.
  */
 function createDebuggerCheck(trustedOrigin, manifestURL) {
     "use strict";
-    const local = Object.freeze({"moduleId": "userscript-debugger-module", "schema": 1, "version": "1.0.5", "sha256": "3fc738b2b634bdaca4d191bec5bebef2c361ab16496ef1b0794be7dfd8cff11f"});
+    const local = Object.freeze({"moduleId": "userscript-debugger-module", "schema": 1, "version": "1.0.6", "sha256": "ef8d719f6ebcfbd84122010a3e4f97ac51c0eb4b40c33835ce8b553a875fe32c"});
     const key = "tw:debug:release:1:" + manifestURL;
     let pending, memory, retryAt = 0;
     const version = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -44,9 +44,29 @@ function createDebuggerCheck(trustedOrigin, manifestURL) {
         return c && Number.isSafeInteger(c.at) && c.at <= Date.now() &&
             Date.now()-c.at < 86400000 && valid(c.meta);
     }
+    // Limit decoded transfers even when the server omits Content-Length.
+    async function smallJSON(response) {
+        if (!response.body?.getReader || typeof TextDecoder !== "function") return null;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8", {fatal:true});
+        let bytes = 0, raw = "", done = false;
+        try {
+            for (;;) {
+                const part = await reader.read();
+                if (part.done) { done = true; return raw + decoder.decode(); }
+                bytes += part.value.byteLength;
+                if (bytes > 2048) return null;
+                raw += decoder.decode(part.value, {stream:true});
+            }
+        } finally {
+            if (!done) try { await reader.cancel(); } catch (_) {}
+            reader.releaseLock();
+        }
+    }
     async function run() {
         if (!trustedOrigin || !manifestURL) return {status:"disabled"};
-        const url = new URL(manifestURL);
+        let url;
+        try { url = new URL(manifestURL); } catch (_) { return {status:"invalid"}; }
         if (url.protocol !== "https:" || url.origin !== trustedOrigin || url.username || url.password ||
             url.href !== manifestURL || /[?#]/.test(manifestURL)) return {status:"invalid"};
         if (fresh(memory)) return describe(memory.meta,memory.store);
@@ -72,8 +92,8 @@ function createDebuggerCheck(trustedOrigin, manifestURL) {
             if (!r.ok || r.redirected || r.url !== url.href ||
                 !/^application\/json(?:;|$)/i.test(r.headers.get("content-type") || "") ||
                 Number(r.headers.get("content-length")) > 2048) return {status:"invalid"};
-            const raw = await r.text();
-            if (raw.length > 2048) return {status:"invalid"};
+            const raw = await smallJSON(r);
+            if (raw === null || raw.length > 2048) return {status:"invalid"};
             let meta;
             try { meta = JSON.parse(raw); } catch (_) { return {status:"invalid"}; }
             if (!valid(meta)) return {status:"invalid"};
